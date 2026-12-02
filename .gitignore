@@ -1,0 +1,14 @@
+# Datos de la competencia: no se versionan (solo el script de descarga)
+datos/*
+!datos/descargar.py
+
+# Entorno y cachés
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+
+# Credenciales: nunca deben subirse
+kaggle.json
+access_token
+.env

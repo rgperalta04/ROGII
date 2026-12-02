@@ -1,0 +1,18 @@
+[project]
+name = "rogii-wellbore-geology"
+version = "0.1.0"
+description = "Predicción de TVT en pozos horizontales (Kaggle ROGII)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ipykernel",
+    "jupyterlab",
+    "kaggle",
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "seaborn",
+]
+
+[tool.uv]
+# El proyecto no se instala como paquete: solo gestiona el entorno
+package = false
