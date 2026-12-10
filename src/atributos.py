@@ -84,9 +84,9 @@ def filtro_particulas(vista, tw, semilla, n=500, paso=5):
 class Vecinos:
     """Superficie geológica (tope BUDA) de los pozos de entrenamiento."""
 
-    def __init__(self, pozos_entrenamiento):
+    def __init__(self, pozos_entrenamiento, paso=100):
         self.ids = np.array(list(pozos_entrenamiento))
-        self.puntos = [pozos_entrenamiento[w].iloc[::100][["X", "Y", "BUDA"]].dropna().to_numpy()
+        self.puntos = [pozos_entrenamiento[w].iloc[::paso][["X", "Y", "BUDA"]].dropna().to_numpy()
                        for w in self.ids]
         self.arboles = [KDTree(p[:, :2]) for p in self.puntos]
         self.centros = np.array([p[:, :2].mean(axis=0) for p in self.puntos])
@@ -163,3 +163,66 @@ def rasgos_pozo(pozo_id, vista, tw, vecinos, particulas, excluir=frozenset()):
     f.update(vecinos.rasgos(pozo_id, vista, excluir))
     f["tw_vecinos"] = f["gr_11"] - np.interp(tvt_ps + f["vecinos"], tw_tvt, tw_gr)
     return pd.DataFrame(f)[COLUMNAS_MODELO].astype("float32")
+
+
+class VecinosPlano(Vecinos):
+    """Estima la superficie ajustando un plano inclinado a los pozos cercanos.
+
+    S = a + b·dx + c·dy, por mínimos cuadrados ponderados, con 3 puntos de cada uno
+    de los N_VECINOS pozos más cercanos (el más próximo y otros a ±salto_ft).
+    La regularización sobre b y c evita planos extremos con puntos casi alineados.
+    """
+
+    def __init__(self, pozos_entrenamiento, paso=20, salto_ft=500, suavizado_ft=100, regularizacion=0.01):
+        super().__init__(pozos_entrenamiento, paso)
+        self.salto = salto_ft // paso
+        self.suavizado, self.regularizacion = suavizado_ft, regularizacion
+
+    def rasgos(self, pozo_id, vista, excluir=frozenset()):
+        """Devuelve la estimación del plano y su error en el tramo anterior a PS."""
+        i, prefijo, post = rejilla(vista)
+        filas = np.concatenate([prefijo, [i - 1], post])
+        xy = vista[["X", "Y"]].to_numpy()[filas]
+        orden = np.argsort(np.hypot(*(self.centros - xy.mean(axis=0)).T))
+        prohibidos = set(excluir) | {pozo_id}
+        cercanos = [j for j in orden if self.ids[j] not in prohibidos][:N_CANDIDATOS]
+        D = np.empty((len(filas), len(cercanos)))
+        P = np.empty(D.shape, dtype=int)
+        for c, j in enumerate(cercanos):
+            dist, pos = self.arboles[j].query(xy, k=1)
+            D[:, c], P[:, c] = dist[:, 0], pos[:, 0]
+        sel = np.argsort(D, axis=1)[:, :N_VECINOS]
+
+        muestras = np.empty((len(filas), N_VECINOS, 3, 3))   # (punto, pozo, desplazamiento, x/y/tope)
+        pos_sel = np.take_along_axis(P, sel, 1)
+        for c in np.unique(sel):
+            puntos = self.puntos[cercanos[c]]
+            fila, vecino = np.nonzero(sel == c)
+            for k, salto in enumerate([-self.salto, 0, self.salto]):
+                muestras[fila, vecino, k] = puntos[np.clip(pos_sel[fila, vecino] + salto, 0, len(puntos) - 1)]
+        m = muestras.reshape(len(filas), -1, 3)
+
+        dx = (m[:, :, 0] - xy[:, None, 0]) / 1000          # en miles de pies
+        dy = (m[:, :, 1] - xy[:, None, 1]) / 1000
+        peso = 1 / (dx ** 2 + dy ** 2 + (self.suavizado / 1000) ** 2)
+        peso /= peso.sum(1, keepdims=True)
+        A = np.stack([np.ones_like(dx), dx, dy], axis=2)
+        normal = np.einsum("nki,nk,nkj->nij", A, peso, A) + np.diag([0.0, self.regularizacion, self.regularizacion])
+        lado = np.einsum("nki,nk,nk->ni", A, peso, m[:, :, 2])
+        s = np.linalg.solve(normal, lado[:, :, None])[:, 0, 0]
+
+        z, tvt_in = vista["Z"].to_numpy(), vista["TVT_input"].to_numpy()
+        p = len(prefijo)
+        est = -(z[filas] - z[i - 1]) + (s - s[p])
+        error = np.sqrt(np.mean((tvt_in[i - 1] + est[:p] - tvt_in[prefijo]) ** 2))
+        return {"plano": est[p + 1:], "error_plano": np.full(len(post), error)}
+
+
+# Modelo del segundo envío: vecinos densos (20 ft) más la estimación del plano
+COLUMNAS_FINALES = COLUMNAS_MODELO + ["plano", "error_plano"]
+
+
+def rasgos_finales(pozo_id, vista, tw, vecinos, plano, particulas, excluir=frozenset()):
+    tabla = rasgos_pozo(pozo_id, vista, tw, vecinos, particulas, excluir)
+    extra = plano.rasgos(pozo_id, vista, excluir)
+    return tabla.assign(**{k: v.astype("float32") for k, v in extra.items()})[COLUMNAS_FINALES]
